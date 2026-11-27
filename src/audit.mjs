@@ -1,5 +1,5 @@
 import { GLOBCAGE_ERROR_CODES, GLOBCAGE_SEVERITY, GlobCageError } from './errors.mjs';
-import { compileGlobInternal, matchCompiled } from './matcher.mjs';
+import { compileGlobInternal, compiledSecurityFindings, matchCompiled } from './matcher.mjs';
 import { resolvePolicy } from './policy.mjs';
 import { scanPatternLexical } from './security.mjs';
 import { deepFreeze, hasBlockingFinding, makeFinding, nullObject, pushFinding } from './utils.mjs';
@@ -12,7 +12,13 @@ const SECRET_CANARIES = Object.freeze([
   '.aws/credentials',
   'id_rsa',
   'secrets/prod.pem',
-  'certs/server.key'
+  'certs/server.key',
+  'server.pem',
+  'server.key',
+  'bundle.p12',
+  'store.pfx',
+  'prod.pem',
+  '.env.production'
 ]);
 
 const DOTFILE_CANARIES = Object.freeze([
@@ -48,6 +54,14 @@ function pushSyntaxFinding(findings, error, policy, state) {
     policy.maxFindings,
     state
   );
+}
+
+function addSemanticFindings(compiled, policy, findings, state) {
+  if (compiled === null || compiled.comment) return;
+  for (const item of compiledSecurityFindings(compiled, policy)) {
+    if (findings.some((finding) => finding.code === item.code)) continue;
+    pushFinding(findings, makeFinding(item.code, item.severity, item.message), policy.maxFindings, state);
+  }
 }
 
 function addCanaryFindings(compiled, policy, findings, state) {
@@ -104,7 +118,7 @@ export function auditGlob(pattern, options) {
   let syntaxValid = typeof pattern === 'string';
   if (typeof pattern === 'string') {
     try {
-      compiled = compileGlobInternal(pattern, policy, false);
+      compiled = compileGlobInternal(pattern, policy, false, { findings, state });
     } catch (error) {
       if (error instanceof GlobCageError) {
         syntaxValid = SYNTAX_INVALID_CODES.has(error.code) ? false : syntaxValid;
@@ -115,6 +129,7 @@ export function auditGlob(pattern, options) {
       }
     }
   }
+  addSemanticFindings(compiled, policy, findings, state);
   addCanaryFindings(compiled, policy, findings, state);
   const stats = compiled === null
     ? deepFreeze({ atoms: 0, stars: 0, classes: 0, extglobs: 0, globstars: 0, states: 0, expansions: 0, segments: 0 })

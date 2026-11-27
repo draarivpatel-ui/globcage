@@ -3,7 +3,7 @@ import { GLOBCAGE_ERROR_CODES, GlobCageError } from './errors.mjs';
 import { compileGlob, isCompiledGlob, matchCompiled } from './matcher.mjs';
 import { resolvePolicy } from './policy.mjs';
 import { percentDecodeRepeated } from './security.mjs';
-import { controlCharacterOffset, deepFreeze, firstUnpairedSurrogateOffset, normalizeSeparators } from './utils.mjs';
+import { bidiOrLineControlOffset, controlCharacterOffset, deepFreeze, firstUnpairedSurrogateOffset, normalizeSeparators, utf8ByteLength } from './utils.mjs';
 
 function isDrivePrefix(text) {
   return text.length >= 2 && ((text[0] >= 'a' && text[0] <= 'z') || (text[0] >= 'A' && text[0] <= 'Z')) && text[1] === ':';
@@ -43,13 +43,27 @@ function normalizeAbsoluteLexical(input) {
   return '/' + joined;
 }
 
-function cleanCandidateInput(path) {
+function windowsTrailingParentSegment(segment) {
+  return /^\.{2}[. ]+$/.test(segment);
+}
+
+function hasParentForm(path) {
+  return normalizeSeparators(path).split('/').some((segment) => segment === '..' || windowsTrailingParentSegment(segment));
+}
+
+function cleanCandidateInput(path, policy) {
   if (typeof path !== 'string' || path.length === 0) return false;
+  if (utf8ByteLength(path) > policy.maxPathLength) return false;
   if (path.includes('\0')) return false;
   if (controlCharacterOffset(path) !== -1) return false;
+  if (bidiOrLineControlOffset(path) !== -1) return false;
   if (firstUnpairedSurrogateOffset(path) !== -1) return false;
-  const decoded = normalizeSeparators(percentDecodeRepeated(path));
-  if (decoded.split('/').includes('..')) return false;
+  const normalized = normalizeSeparators(path);
+  if (isDrivePrefix(normalized) && normalized[2] !== '/') return false;
+  const decoded = percentDecodeRepeated(path);
+  const decodedNormalized = normalizeSeparators(decoded);
+  if (hasParentForm(path) || hasParentForm(decoded)) return false;
+  if (normalized.split('/').length !== decodedNormalized.split('/').length) return false;
   return true;
 }
 
@@ -103,10 +117,16 @@ function validateRoot(rootDir) {
   if (typeof rootDir !== 'string' || rootDir.length === 0) {
     throw new GlobCageError(GLOBCAGE_ERROR_CODES.ROOT_INVALID, 'root directory must be a non-empty string');
   }
-  if (rootDir.includes('\0') || controlCharacterOffset(rootDir) !== -1 || firstUnpairedSurrogateOffset(rootDir) !== -1) {
+  if (utf8ByteLength(rootDir) > 4096 || rootDir.includes('\0') || controlCharacterOffset(rootDir) !== -1 || bidiOrLineControlOffset(rootDir) !== -1 || firstUnpairedSurrogateOffset(rootDir) !== -1) {
     throw new GlobCageError(GLOBCAGE_ERROR_CODES.ROOT_INVALID, 'root directory contains a NUL, control, or invalid Unicode character');
   }
   const normalized = normalizeAbsoluteLexical(rootDir);
+  if (normalized !== null) {
+    const lowered = normalized.toLowerCase();
+    if (lowered.startsWith('//./') || lowered.startsWith('//?/')) {
+      throw new GlobCageError(GLOBCAGE_ERROR_CODES.ROOT_INVALID, 'root directory must not use a Windows device namespace path');
+    }
+  }
   if (normalized === null) {
     throw new GlobCageError(GLOBCAGE_ERROR_CODES.ROOT_INVALID, 'root directory must be an absolute POSIX, Windows drive, or UNC path');
   }
@@ -114,7 +134,7 @@ function validateRoot(rootDir) {
 }
 
 function containment(root, candidate, policy) {
-  if (!cleanCandidateInput(candidate)) return null;
+  if (!cleanCandidateInput(candidate, policy)) return null;
   const normalizedInput = normalizeSeparators(candidate);
   const rawHasParent = normalizedInput.split('/').includes('..');
   if (rawHasParent) return null;

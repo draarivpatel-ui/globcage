@@ -129,6 +129,26 @@ function deepFreeze(value, seen = new Set()) {
   return Object.freeze(value);
 }
 
+function copyForFreeze(value, seen) {
+  if (value === null || typeof value !== 'object') return value;
+  if (seen.has(value)) return seen.get(value);
+  if (Array.isArray(value)) {
+    const copy = [];
+    seen.set(value, copy);
+    for (const item of value) copy.push(copyForFreeze(item, seen));
+    return copy;
+  }
+  const copy = nullObject();
+  seen.set(value, copy);
+  for (const key of Object.keys(value)) copy[key] = copyForFreeze(value[key], seen);
+  return copy;
+}
+
+function deepFreezeCopy(value) {
+  if (value === null || typeof value !== 'object') return value;
+  return deepFreeze(copyForFreeze(value, new Map()));
+}
+
 const DANGEROUS_KEYS = Object.freeze(['__proto__', 'constructor', 'prototype', 'toString', 'valueOf']);
 
 function hasDangerousKey(value, depth = 0) {
@@ -146,7 +166,7 @@ function makeFinding(code, severity, message, extras = {}) {
   finding.severity = severity;
   finding.message = message;
   if (typeof extras.offset === 'number') finding.offset = extras.offset;
-  if (extras.detail !== undefined) finding.detail = deepFreeze(extras.detail);
+  if (extras.detail !== undefined) finding.detail = deepFreezeCopy(extras.detail);
   return Object.freeze(finding);
 }
 
@@ -171,6 +191,18 @@ function hasBlockingFinding(findings) {
 
 function codePoints(text) {
   return Array.from(text);
+}
+
+function utf8ByteLength(text) {
+  let total = 0;
+  for (const char of text) {
+    const cp = char.codePointAt(0);
+    if (cp <= 0x7f) total += 1;
+    else if (cp <= 0x7ff) total += 2;
+    else if (cp <= 0xffff) total += 3;
+    else total += 4;
+  }
+  return total;
 }
 
 function isHighSurrogate(unit) {
@@ -250,12 +282,14 @@ const __exports = Object.create(null);
 __exports["nullObject"] = nullObject;
 __exports["isPlainObject"] = isPlainObject;
 __exports["deepFreeze"] = deepFreeze;
+__exports["deepFreezeCopy"] = deepFreezeCopy;
 __exports["DANGEROUS_KEYS"] = DANGEROUS_KEYS;
 __exports["hasDangerousKey"] = hasDangerousKey;
 __exports["makeFinding"] = makeFinding;
 __exports["pushFinding"] = pushFinding;
 __exports["hasBlockingFinding"] = hasBlockingFinding;
 __exports["codePoints"] = codePoints;
+__exports["utf8ByteLength"] = utf8ByteLength;
 __exports["isHighSurrogate"] = isHighSurrogate;
 __exports["isLowSurrogate"] = isLowSurrogate;
 __exports["firstUnpairedSurrogateOffset"] = firstUnpairedSurrogateOffset;
@@ -525,7 +559,7 @@ return __exports;
 const __globcageModule3 = (() => {
 const { GLOBCAGE_ERROR_CODES, GlobCageError } = __globcageModule0;
 const { resolvePolicy } = __globcageModule2;
-const { deepFreeze } = __globcageModule1;
+const { bidiOrLineControlOffset, controlCharacterOffset, deepFreeze, firstUnpairedSurrogateOffset, utf8ByteLength } = __globcageModule1;
 function braceError(code, message, offset, detail) {
   return new GlobCageError(code, message, { offset, detail });
 }
@@ -780,12 +814,25 @@ function validateExpansionInput(pattern, policy) {
   if (typeof pattern !== 'string') {
     throw new GlobCageError(GLOBCAGE_ERROR_CODES.INPUT_TYPE, 'glob pattern must be a string', { detail: { type: typeof pattern } });
   }
-  if (pattern.length > policy.maxPatternLength) {
-    throw new GlobCageError(GLOBCAGE_ERROR_CODES.INPUT_TOO_LONG, 'glob pattern length exceeds policy budget', { detail: { length: pattern.length, maximum: policy.maxPatternLength } });
+  const bytes = utf8ByteLength(pattern);
+  if (bytes > policy.maxPatternLength) {
+    throw new GlobCageError(GLOBCAGE_ERROR_CODES.INPUT_TOO_LONG, 'glob pattern UTF-8 byte length exceeds policy budget', { detail: { bytes, maximum: policy.maxPatternLength } });
   }
   const nul = pattern.indexOf('\0');
   if (nul !== -1) {
     throw new GlobCageError(GLOBCAGE_ERROR_CODES.NUL_BYTE, 'glob pattern contains a NUL byte', { offset: nul });
+  }
+  const control = controlCharacterOffset(pattern);
+  if (control !== -1) {
+    throw new GlobCageError(GLOBCAGE_ERROR_CODES.CONTROL_CHARACTER, 'glob pattern contains a control character', { offset: control });
+  }
+  const bidi = bidiOrLineControlOffset(pattern);
+  if (bidi !== -1) {
+    throw new GlobCageError(GLOBCAGE_ERROR_CODES.BIDI_CONTROL, 'glob pattern contains a bidirectional or line-separator control character', { offset: bidi });
+  }
+  const surrogate = firstUnpairedSurrogateOffset(pattern);
+  if (surrogate !== -1) {
+    throw new GlobCageError(GLOBCAGE_ERROR_CODES.UNPAIRED_SURROGATE, 'glob pattern contains an unpaired Unicode surrogate', { offset: surrogate });
   }
 }
 
@@ -826,7 +873,7 @@ return __exports;
 
 const __globcageModule4 = (() => {
 const { GLOBCAGE_ERROR_CODES, GLOBCAGE_SEVERITY } = __globcageModule0;
-const { bidiOrLineControlOffset, controlCharacterOffset, firstUnpairedSurrogateOffset, makeFinding, normalizeSeparators, pushFinding } = __globcageModule1;
+const { bidiOrLineControlOffset, controlCharacterOffset, firstUnpairedSurrogateOffset, makeFinding, normalizeSeparators, pushFinding, utf8ByteLength } = __globcageModule1;
 function driveLike(text) {
   return text.length >= 2 && ((text[0] >= 'a' && text[0] <= 'z') || (text[0] >= 'A' && text[0] <= 'Z')) && text[1] === ':';
 }
@@ -847,9 +894,10 @@ function percentDecodeOnce(text) {
   return output;
 }
 
-function percentDecodeRepeated(text, rounds = 3) {
+function percentDecodeRepeated(text, rounds) {
+  const maximum = rounds === undefined ? text.length : Math.max(0, Math.min(rounds, text.length));
   let current = text;
-  for (let round = 0; round < rounds; round += 1) {
+  for (let round = 0; round < maximum; round += 1) {
     const next = percentDecodeOnce(current);
     if (next === current) break;
     current = next;
@@ -857,9 +905,13 @@ function percentDecodeRepeated(text, rounds = 3) {
   return current;
 }
 
+function windowsTrailingParentSegment(segment) {
+  return segment === '..' || /^\.{2}[. ]+$/.test(segment);
+}
+
 function hasTraversalSegment(text) {
   const normalized = normalizeSeparators(text);
-  return normalized.split('/').some((segment) => segment === '..');
+  return normalized.split('/').some((segment) => windowsTrailingParentSegment(segment));
 }
 
 function isBroadOnlyPattern(text) {
@@ -902,6 +954,18 @@ function looksLikeUncPath(pattern) {
   return index > 2 && index < pattern.length;
 }
 
+function uniqueForms(values) {
+  return Object.freeze(Array.from(new Set(values)));
+}
+
+function firstMapped(forms, mapper) {
+  for (const form of forms) {
+    const value = mapper(form);
+    if (value !== null && value !== false) return value;
+  }
+  return null;
+}
+
 function scanPatternLexical(pattern, policy, findings, state) {
   const push = (code, severity, message, extras = {}) => {
     pushFinding(findings, makeFinding(code, severity, message, extras), policy.maxFindings, state);
@@ -912,8 +976,9 @@ function scanPatternLexical(pattern, policy, findings, state) {
     push(GLOBCAGE_ERROR_CODES.INPUT_TYPE, GLOBCAGE_SEVERITY.CRITICAL, 'glob pattern must be a string', { detail: { type: typeof pattern } });
     return;
   }
-  if (pattern.length > policy.maxPatternLength) {
-    push(GLOBCAGE_ERROR_CODES.INPUT_TOO_LONG, GLOBCAGE_SEVERITY.HIGH, 'glob pattern length exceeds policy budget', { detail: { length: pattern.length, maximum: policy.maxPatternLength } });
+  const patternBytes = utf8ByteLength(pattern);
+  if (patternBytes > policy.maxPatternLength) {
+    push(GLOBCAGE_ERROR_CODES.INPUT_TOO_LONG, GLOBCAGE_SEVERITY.HIGH, 'glob pattern UTF-8 byte length exceeds policy budget', { detail: { bytes: patternBytes, maximum: policy.maxPatternLength } });
   }
   const nul = pattern.indexOf('\0');
   if (nul !== -1) {
@@ -933,10 +998,23 @@ function scanPatternLexical(pattern, policy, findings, state) {
   }
 
   const windowsNormalized = normalizeSeparators(pattern);
-  const normalized = pattern;
-  const decoded = normalizeSeparators(percentDecodeRepeated(pattern));
-  if (hasTraversalSegment(pattern) || hasTraversalSegment(windowsNormalized) || hasTraversalSegment(decoded)) {
-    const encoded = !hasTraversalSegment(pattern) && !hasTraversalSegment(windowsNormalized) && hasTraversalSegment(decoded);
+  const decodedRaw = percentDecodeRepeated(pattern);
+  const decoded = normalizeSeparators(decodedRaw);
+  const separatorForms = uniqueForms([pattern, windowsNormalized, decoded]);
+  const directForms = uniqueForms([pattern, decodedRaw]);
+
+  if (nul === -1 && decoded.includes('\0')) {
+    push(GLOBCAGE_ERROR_CODES.NUL_BYTE, GLOBCAGE_SEVERITY.CRITICAL, 'percent-encoded glob input decodes to a NUL byte', { detail: { encoded: true } });
+  }
+  const decodedControl = controlCharacterOffset(decoded);
+  if (control === -1 && decodedControl !== -1) {
+    push(GLOBCAGE_ERROR_CODES.CONTROL_CHARACTER, GLOBCAGE_SEVERITY.HIGH, 'percent-encoded glob input decodes to a control character', { detail: { encoded: true } });
+  }
+
+  const rawTraversal = hasTraversalSegment(pattern) || hasTraversalSegment(windowsNormalized);
+  const decodedTraversal = hasTraversalSegment(decoded);
+  if (rawTraversal || decodedTraversal) {
+    const encoded = !rawTraversal && decodedTraversal;
     push(
       encoded ? GLOBCAGE_ERROR_CODES.ENCODED_TRAVERSAL : GLOBCAGE_ERROR_CODES.TRAVERSAL,
       severityFor(policy.allowTraversal),
@@ -945,18 +1023,25 @@ function scanPatternLexical(pattern, policy, findings, state) {
     );
   }
 
-  if (windowsNormalized.startsWith('//?/') || windowsNormalized.startsWith('//./')) {
+  const hasDevicePath = separatorForms.some((form) => form.startsWith('//?/') || form.startsWith('//./'));
+  const hasUncPath = separatorForms.some((form) => looksLikeUncPath(form) || form.startsWith('//'));
+  const hasDrivePath = separatorForms.some((form) => driveLike(form));
+  const hasAbsolutePath = directForms.some((form) => form.startsWith('/'));
+  if (hasDevicePath) {
     push(GLOBCAGE_ERROR_CODES.DEVICE_PATH, severityFor(policy.allowUNC), 'glob pattern uses a Windows device path namespace');
-  } else if (looksLikeUncPath(pattern) || pattern.startsWith('//')) {
+  } else if (hasUncPath) {
     push(GLOBCAGE_ERROR_CODES.UNC_PATH, severityFor(policy.allowUNC), 'glob pattern uses a UNC or server-share path');
-  } else if (driveLike(pattern) || driveLike(windowsNormalized)) {
+  } else if (hasDrivePath) {
     push(GLOBCAGE_ERROR_CODES.WINDOWS_DRIVE_PATH, severityFor(policy.allowWindowsDrive), 'glob pattern uses a Windows drive-letter path');
-  } else if (pattern.startsWith('/')) {
+  } else if (hasAbsolutePath) {
     push(GLOBCAGE_ERROR_CODES.ABSOLUTE_PATH, severityFor(policy.allowAbsolute), 'glob pattern is an absolute path');
   }
 
-  const firstSegment = normalized.split('/')[0] || '';
-  if (firstSegment === '~' || firstSegment.startsWith('~')) {
+  const tildeForm = firstMapped(directForms, (form) => {
+    const firstSegment = form.split('/')[0] || '';
+    return firstSegment === '~' || firstSegment.startsWith('~') ? firstSegment : null;
+  });
+  if (tildeForm !== null) {
     push(GLOBCAGE_ERROR_CODES.TILDE_EXPANSION, severityFor(policy.allowTilde), 'glob pattern can invoke home-directory tilde expansion');
   }
 
@@ -964,12 +1049,12 @@ function scanPatternLexical(pattern, policy, findings, state) {
     push(GLOBCAGE_ERROR_CODES.BROAD_WILDCARD, GLOBCAGE_SEVERITY.HIGH, 'glob pattern is an unbounded broad wildcard');
   }
 
-  const dotfile = firstDotfileSegment(pattern);
+  const dotfile = firstMapped(separatorForms, (form) => firstDotfileSegment(form));
   if (!policy.allowDotfiles && dotfile !== null) {
     push(GLOBCAGE_ERROR_CODES.DOTFILE_DENIED, GLOBCAGE_SEVERITY.HIGH, 'glob pattern explicitly addresses a hidden dotfile path', { offset: dotfile.offset, detail: { segment: dotfile.segment } });
   }
 
-  const secret = secretSegmentFinding(pattern);
+  const secret = firstMapped(separatorForms, (form) => secretSegmentFinding(form));
   if (policy.protectSecrets && secret !== null) {
     push(GLOBCAGE_ERROR_CODES.SECRET_FILE, GLOBCAGE_SEVERITY.CRITICAL, 'glob pattern explicitly addresses a credential, key, or secret-file location', { detail: { segment: secret } });
   }
@@ -986,8 +1071,8 @@ const __globcageModule5 = (() => {
 const { expandBraces } = __globcageModule3;
 const { GLOBCAGE_ERROR_CODES, GLOBCAGE_SEVERITY, GlobCageError } = __globcageModule0;
 const { resolvePolicy } = __globcageModule2;
-const { scanPatternLexical } = __globcageModule4;
-const { canonicalChar, charsEqual, codePoints, controlCharacterOffset, deepFreeze, firstUnpairedSurrogateOffset, makeFinding } = __globcageModule1;
+const { percentDecodeRepeated, scanPatternLexical } = __globcageModule4;
+const { bidiOrLineControlOffset, canonicalChar, charsEqual, codePoints, controlCharacterOffset, deepFreeze, firstUnpairedSurrogateOffset, makeFinding, utf8ByteLength } = __globcageModule1;
 const EXTGLOB_OPENERS = new Set(['?', '*', '+', '@', '!']);
 const POSIX_CLASS_NAMES = new Set(['alpha', 'digit', 'alnum', 'upper', 'lower', 'space', 'blank', 'punct', 'xdigit', 'cntrl', 'graph', 'print']);
 
@@ -999,30 +1084,59 @@ function validatePatternInput(pattern, policy) {
   if (typeof pattern !== 'string') {
     throw new GlobCageError(GLOBCAGE_ERROR_CODES.INPUT_TYPE, 'glob pattern must be a string', { detail: { type: typeof pattern } });
   }
-  if (pattern.length > policy.maxPatternLength) {
-    throw new GlobCageError(GLOBCAGE_ERROR_CODES.INPUT_TOO_LONG, 'glob pattern length exceeds policy budget', { detail: { length: pattern.length, maximum: policy.maxPatternLength } });
+  const patternBytes = utf8ByteLength(pattern);
+  if (patternBytes > policy.maxPatternLength) {
+    throw new GlobCageError(GLOBCAGE_ERROR_CODES.INPUT_TOO_LONG, 'glob pattern UTF-8 byte length exceeds policy budget', { detail: { bytes: patternBytes, maximum: policy.maxPatternLength } });
   }
   const nul = pattern.indexOf('\0');
   if (nul !== -1) throw new GlobCageError(GLOBCAGE_ERROR_CODES.NUL_BYTE, 'glob pattern contains a NUL byte', { offset: nul });
   const control = controlCharacterOffset(pattern);
   if (control !== -1) throw new GlobCageError(GLOBCAGE_ERROR_CODES.CONTROL_CHARACTER, 'glob pattern contains a control character', { offset: control });
+  const bidi = bidiOrLineControlOffset(pattern);
+  if (bidi !== -1) throw new GlobCageError(GLOBCAGE_ERROR_CODES.BIDI_CONTROL, 'glob pattern contains a bidirectional or line-separator control character', { offset: bidi });
   const surrogate = firstUnpairedSurrogateOffset(pattern);
   if (surrogate !== -1) throw new GlobCageError(GLOBCAGE_ERROR_CODES.UNPAIRED_SURROGATE, 'glob pattern contains an unpaired Unicode surrogate', { offset: surrogate });
+}
+
+function pathWindowsTrailingParentSegment(segment) {
+  return segment === '..' || /^\.{2}[. ]+$/.test(segment);
+}
+
+function pathHasTraversalForm(path) {
+  const forms = new Set();
+  for (const value of [path, percentDecodeRepeated(path)]) {
+    forms.add(value);
+    forms.add(value.replaceAll('\\', '/'));
+  }
+  for (const form of forms) {
+    if (form.split('/').some((segment) => pathWindowsTrailingParentSegment(segment))) return true;
+  }
+  return false;
+}
+
+function validatePathScope(path, policy) {
+  if (!policy.allowTraversal && pathHasTraversalForm(path)) {
+    throw new GlobCageError(GLOBCAGE_ERROR_CODES.TRAVERSAL, 'candidate path contains a parent directory traversal segment');
+  }
 }
 
 function validatePathInput(path, policy) {
   if (typeof path !== 'string') {
     throw new GlobCageError(GLOBCAGE_ERROR_CODES.INPUT_TYPE, 'candidate path must be a string', { detail: { type: typeof path } });
   }
-  if (path.length > policy.maxPathLength) {
-    throw new GlobCageError(GLOBCAGE_ERROR_CODES.PATH_TOO_LONG, 'candidate path length exceeds policy budget', { detail: { length: path.length, maximum: policy.maxPathLength } });
+  const pathBytes = utf8ByteLength(path);
+  if (pathBytes > policy.maxPathLength) {
+    throw new GlobCageError(GLOBCAGE_ERROR_CODES.PATH_TOO_LONG, 'candidate path UTF-8 byte length exceeds policy budget', { detail: { bytes: pathBytes, maximum: policy.maxPathLength } });
   }
   const nul = path.indexOf('\0');
   if (nul !== -1) throw new GlobCageError(GLOBCAGE_ERROR_CODES.NUL_BYTE, 'candidate path contains a NUL byte', { offset: nul });
   const control = controlCharacterOffset(path);
   if (control !== -1) throw new GlobCageError(GLOBCAGE_ERROR_CODES.CONTROL_CHARACTER, 'candidate path contains a control character', { offset: control });
+  const bidi = bidiOrLineControlOffset(path);
+  if (bidi !== -1) throw new GlobCageError(GLOBCAGE_ERROR_CODES.BIDI_CONTROL, 'candidate path contains a bidirectional or line-separator control character', { offset: bidi });
   const surrogate = firstUnpairedSurrogateOffset(path);
   if (surrogate !== -1) throw new GlobCageError(GLOBCAGE_ERROR_CODES.UNPAIRED_SURROGATE, 'candidate path contains an unpaired Unicode surrogate', { offset: surrogate });
+  validatePathScope(path, policy);
   const segments = path.split('/');
   if (segments.length > policy.maxSegments) {
     throw new GlobCageError(GLOBCAGE_ERROR_CODES.TOO_MANY_SEGMENTS, 'candidate path segment count exceeds policy budget', { detail: { count: segments.length, maximum: policy.maxSegments } });
@@ -1376,6 +1490,12 @@ const COMPILE_SECRET_CANARIES = Object.freeze([
   'id_rsa',
   'secrets/prod.pem',
   'certs/server.key',
+  'server.pem',
+  'server.key',
+  'bundle.p12',
+  'store.pfx',
+  'prod.pem',
+  '.env.production',
   'project/.env',
   'project/secrets/prod.pem'
 ]);
@@ -1396,6 +1516,263 @@ function enforceLexicalPolicy(pattern, policy) {
   }
 }
 
+const COMPILED_OBJECTS = new WeakSet();
+
+const SECRET_EXACT_SEGMENTS = Object.freeze([
+  '.env',
+  '.git',
+  '.ssh',
+  '.aws',
+  'secrets',
+  'id_rsa',
+  'id_dsa',
+  'id_ecdsa',
+  'id_ed25519'
+]);
+const SECRET_SUFFIXES = Object.freeze(['.pem', '.key', '.p12', '.pfx']);
+const TRAVERSAL_SEGMENTS = Object.freeze(['..', '.. ', '...']);
+
+function exactSequenceMatches(nodes, text, policy) {
+  try {
+    const chars = codePoints(text);
+    const ctx = { policy, steps: 0, sequenceCache: new WeakMap(), nodeCache: new WeakMap() };
+    return sequenceEndpoints(nodes, 0, chars, ctx).has(chars.length);
+  } catch {
+    return true;
+  }
+}
+
+function nodeNullable(node) {
+  if (node.type === 'star') return true;
+  if (node.type === 'literal' || node.type === 'any' || node.type === 'class') return false;
+  if (node.type !== 'extglob') return false;
+  if (node.kind === '?' || node.kind === '*') return true;
+  if (node.kind === '@' || node.kind === '+') return node.alternatives.some((alternative) => sequenceNullable(alternative));
+  if (node.kind === '!') return !node.alternatives.some((alternative) => sequenceNullable(alternative));
+  return false;
+}
+
+function sequenceNullable(nodes) {
+  return nodes.every((node) => nodeNullable(node));
+}
+
+function nodeMayStartWithDot(node, policy) {
+  if (node.type === 'literal') return node.char === '.';
+  if (node.type === 'any' || node.type === 'star') return policy.dot;
+  if (node.type === 'class') return policy.dot && classMatches(node, '.', policy);
+  if (node.type !== 'extglob') return false;
+  if (!policy.dot) return false;
+  if (node.kind === '!') return true;
+  return node.alternatives.some((alternative) => sequenceMayStartWithDot(alternative, policy));
+}
+
+function sequenceMayStartWithDot(nodes, policy) {
+  if (!policy.dot) {
+    const first = nodes[0];
+    return first !== undefined && first.type === 'literal' && first.char === '.';
+  }
+  for (const node of nodes) {
+    if (nodeMayStartWithDot(node, policy)) return true;
+    if (!nodeNullable(node)) return false;
+  }
+  return false;
+}
+
+function nodeMayEndWith(node, piece, policy) {
+  if (piece.length === 0) return true;
+  if (node.type === 'literal') return piece.length === 1 && charsEqual(piece, node.char, policy.caseSensitive);
+  if (node.type === 'any') return piece.length === 1;
+  if (node.type === 'class') return piece.length === 1 && classMatches(node, piece, policy);
+  if (node.type === 'star') return true;
+  if (node.type !== 'extglob') return false;
+  if (node.kind === '@' || node.kind === '?') {
+    return node.alternatives.some((alternative) => sequenceMayEndWith(alternative, piece, policy));
+  }
+  if (node.kind === '*' || node.kind === '+') {
+    for (let start = 0; start < piece.length; start += 1) {
+      if (node.alternatives.some((alternative) => sequenceMayEndWith(alternative, piece.slice(start), policy))) return true;
+    }
+    return false;
+  }
+  if (node.kind === '!') return true;
+  return false;
+}
+
+function sequenceMayEndWith(nodes, piece, policy) {
+  if (piece.length === 0) return true;
+  for (let index = 0; index < nodes.length; index += 1) {
+    for (let split = 0; split <= piece.length; split += 1) {
+      if (nodeMayEndWith(nodes[index], piece.slice(0, split), policy) && exactSequenceMatches(nodes.slice(index + 1), piece.slice(split), policy)) return true;
+    }
+  }
+  return false;
+}
+
+function nodeMayStartWithText(node, prefix, policy) {
+  if (prefix.length === 0) return true;
+  if (node.type === 'literal') return prefix.length === 1 && charsEqual(prefix, node.char, policy.caseSensitive);
+  if (node.type === 'any') return prefix.length === 1;
+  if (node.type === 'class') return prefix.length === 1 && classMatches(node, prefix, policy);
+  if (node.type === 'star') return true;
+  if (node.type !== 'extglob') return false;
+  if (node.kind === '@' || node.kind === '?') {
+    return node.alternatives.some((alternative) => sequenceMayStartWithText(alternative, prefix, policy));
+  }
+  if (node.kind === '*' || node.kind === '+') {
+    for (let start = 0; start < prefix.length; start += 1) {
+      if (node.alternatives.some((alternative) => sequenceMayStartWithText(alternative, prefix.slice(start), policy))) return true;
+    }
+    return false;
+  }
+  if (node.kind === '!') return true;
+  return false;
+}
+
+function sequenceMayStartWithText(nodes, prefix, policy) {
+  const memo = new Map();
+  const visit = (index, position) => {
+    if (position >= prefix.length) return true;
+    if (index >= nodes.length) return false;
+    const key = index + ':' + position;
+    if (memo.has(key)) return memo.get(key);
+    const node = nodes[index];
+    let result = false;
+    if (nodeNullable(node) && visit(index + 1, position)) result = true;
+    if (!result && nodeMayStartWithText(node, prefix.slice(position), policy)) result = true;
+    for (let end = position + 1; !result && end <= prefix.length; end += 1) {
+      if (exactSequenceMatches([node], prefix.slice(position, end), policy) && visit(index + 1, end)) result = true;
+    }
+    memo.set(key, result);
+    return result;
+  };
+  return visit(0, 0);
+}
+
+function nodeHasExplicitDot(node) {
+  if (node.type === 'literal') return node.char === '.';
+  if (node.type === 'class') return classMatches(node, '.', { caseSensitive: true });
+  if (node.type === 'extglob') return node.alternatives.some((alternative) => alternative.some((part) => nodeHasExplicitDot(part)));
+  return false;
+}
+
+function sequenceWidth(nodes) {
+  let minimum = 0;
+  let maximum = 0;
+  for (const node of nodes) {
+    let nodeMinimum = 0;
+    let nodeMaximum = 0;
+    if (node.type === 'literal' || node.type === 'any' || node.type === 'class') {
+      nodeMinimum = 1;
+      nodeMaximum = 1;
+    } else if (node.type === 'star') {
+      nodeMinimum = 0;
+      nodeMaximum = Infinity;
+    } else if (node.type === 'extglob') {
+      const widths = node.alternatives.map((alternative) => sequenceWidth(alternative));
+      const alternativeMinimum = Math.min(...widths.map((width) => width.minimum));
+      const alternativeMaximum = Math.max(...widths.map((width) => width.maximum));
+      if (node.kind === '@') {
+        nodeMinimum = alternativeMinimum;
+        nodeMaximum = alternativeMaximum;
+      } else if (node.kind === '?') {
+        nodeMinimum = 0;
+        nodeMaximum = alternativeMaximum;
+      } else {
+        nodeMinimum = node.kind === '+' ? alternativeMinimum : 0;
+        nodeMaximum = Infinity;
+      }
+    }
+    minimum += nodeMinimum;
+    maximum += nodeMaximum;
+  }
+  return { minimum, maximum };
+}
+
+function nodeOnlyDotLanguage(node) {
+  if (node.type === 'literal') return node.char === '.';
+  if (node.type !== 'extglob') return false;
+  return node.alternatives.every((alternative) => alternative.length > 0 && alternative.every((part) => nodeOnlyDotLanguage(part)));
+}
+
+function nodesOnlyDotLanguage(nodes) {
+  return nodes.length > 0 && nodes.every((node) => nodeOnlyDotLanguage(node));
+}
+
+function variableWidthNode(node) {
+  return node.type === 'star' || (node.type === 'extglob' && (node.kind === '*' || node.kind === '+' || node.kind === '!'));
+}
+
+function nodesMayMatchSecret(nodes, policy) {
+  for (const secret of SECRET_EXACT_SEGMENTS) {
+    if (exactSequenceMatches(nodes, secret, policy)) return true;
+  }
+  let prefixStart = 0;
+  while (prefixStart < nodes.length && variableWidthNode(nodes[prefixStart])) prefixStart += 1;
+  if (sequenceMayStartWithText(nodes.slice(prefixStart), '.env.', policy)) return true;
+  let tailStart = 0;
+  for (let index = 0; index < nodes.length; index += 1) {
+    if (variableWidthNode(nodes[index])) tailStart = index + 1;
+  }
+  const tail = nodes.slice(tailStart);
+  if (tail.length === 0) return true;
+  for (const suffix of SECRET_SUFFIXES) {
+    if (sequenceMayEndWith(tail, suffix, policy)) return true;
+  }
+  return false;
+}
+
+function nodesMayMatchTraversal(nodes, policy) {
+  if (!nodes.some((node) => nodeHasExplicitDot(node))) return false;
+  const width = sequenceWidth(nodes);
+  const dotOnly = nodesOnlyDotLanguage(nodes);
+  for (const traversal of TRAVERSAL_SEGMENTS) {
+    if ((width.maximum <= traversal.length || dotOnly) && exactSequenceMatches(nodes, traversal, { ...policy, dot: true })) return true;
+  }
+  return false;
+}
+
+function trailingGlobstar(segments, index) {
+  for (let position = index + 1; position < segments.length; position += 1) {
+    if (segments[position].type !== 'globstar') return false;
+  }
+  return true;
+}
+
+function compiledSecurityFindings(compiled, policy) {
+  const output = [];
+  for (const alternative of compiled.alternatives) {
+    for (let index = 0; index < alternative.segments.length; index += 1) {
+      const piece = alternative.segments[index];
+      if (piece.type === 'globstar') {
+        if (trailingGlobstar(alternative.segments, index)) {
+          if (policy.protectSecrets) {
+            output.push({ code: GLOBCAGE_ERROR_CODES.SECRET_FILE, severity: GLOBCAGE_SEVERITY.CRITICAL, message: 'trailing globstar can match credential, key, or secret-file names' });
+          }
+          if (!policy.allowDotfiles && policy.dot) {
+            output.push({ code: GLOBCAGE_ERROR_CODES.DOTFILE_DENIED, severity: GLOBCAGE_SEVERITY.HIGH, message: 'trailing globstar can match hidden dotfile paths' });
+          }
+        }
+        continue;
+      }
+      if (policy.protectSecrets && nodesMayMatchSecret(piece.nodes, policy)) {
+        output.push({ code: GLOBCAGE_ERROR_CODES.SECRET_FILE, severity: GLOBCAGE_SEVERITY.CRITICAL, message: 'glob segment can match credential, key, or secret-file names' });
+      }
+      if (!policy.allowTraversal && nodesMayMatchTraversal(piece.nodes, policy)) {
+        output.push({ code: GLOBCAGE_ERROR_CODES.TRAVERSAL, severity: GLOBCAGE_SEVERITY.HIGH, message: 'glob segment can exactly match a parent directory traversal segment' });
+      }
+      if (!policy.allowDotfiles && sequenceMayStartWithDot(piece.nodes, policy)) {
+        output.push({ code: GLOBCAGE_ERROR_CODES.DOTFILE_DENIED, severity: GLOBCAGE_SEVERITY.HIGH, message: 'glob segment can match hidden dotfile paths' });
+      }
+    }
+  }
+  return output;
+}
+
+function enforceSemanticPolicy(compiled, policy) {
+  const finding = compiledSecurityFindings(compiled, policy)[0];
+  if (finding !== undefined) throw new GlobCageError(finding.code, finding.message);
+}
+
 function enforceCanaryPolicy(compiled, policy) {
   if (compiled.comment) return;
   if (policy.protectSecrets) {
@@ -1414,7 +1791,7 @@ function enforceCanaryPolicy(compiled, policy) {
   }
 }
 
-function compileGlobInternal(pattern, policy, enforceSecurity = true) {
+function compileGlobInternal(pattern, policy, enforceSecurity = true, auditCollect = null) {
   validatePatternInput(pattern, policy);
   if (enforceSecurity) enforceLexicalPolicy(pattern, policy);
   const prepared = preprocessGitignore(pattern, policy);
@@ -1437,11 +1814,20 @@ function compileGlobInternal(pattern, policy, enforceSecurity = true) {
       stats: deepFreeze({ atoms: 0, stars: 0, classes: 0, extglobs: 0, globstars: 0, states: 0, expansions: 1, segments: 0 })
     };
     commentCompiled.match = () => false;
-    return deepFreeze(commentCompiled);
+    const frozenComment = deepFreeze(commentCompiled);
+    COMPILED_OBJECTS.add(frozenComment);
+    return frozenComment;
   }
   const expanded = policy.braceExpansion ? expandBraces(prepared.body, policy) : Object.freeze([prepared.body]);
   if (expanded.length > policy.maxExpansions) {
     throw syntaxError(GLOBCAGE_ERROR_CODES.BRACE_EXPANSION_LIMIT, 'brace expansion count exceeds policy budget', 0, { count: expanded.length, maximum: policy.maxExpansions });
+  }
+  if (enforceSecurity) {
+    for (const expansion of expanded) enforceLexicalPolicy(expansion, policy);
+  } else if (auditCollect !== null) {
+    for (const expansion of expanded) {
+      if (expansion !== prepared.body) scanPatternLexical(expansion, policy, auditCollect.findings, auditCollect.state);
+    }
   }
   const alternatives = [];
   let globstars = 0;
@@ -1497,7 +1883,11 @@ function compileGlobInternal(pattern, policy, enforceSecurity = true) {
   };
   compiled.match = (candidate) => matchCompiled(compiled, candidate, policy);
   const frozen = deepFreeze(compiled);
-  if (enforceSecurity) enforceCanaryPolicy(frozen, policy);
+  COMPILED_OBJECTS.add(frozen);
+  if (enforceSecurity) {
+    enforceSemanticPolicy(frozen, policy);
+    enforceCanaryPolicy(frozen, policy);
+  }
   return frozen;
 }
 
@@ -1748,6 +2138,8 @@ function simpleSegmentMatch(nodes, chars, policy, steps) {
 
 function segmentMatches(piece, segment, policy, steps) {
   const chars = codePoints(segment);
+  const firstNode = piece.nodes[0];
+  if (!policy.dot && segment.startsWith('.') && !(firstNode !== undefined && firstNode.type === 'literal' && firstNode.char === '.')) return false;
   if (piece.simple === true) return simpleSegmentMatch(piece.nodes, chars, policy, steps);
   if (piece.nfa !== null && piece.nfa !== undefined) return simulateNfa(piece.nfa, chars, policy, steps);
   const ctx = { policy, steps: steps.count, sequenceCache: new WeakMap(), nodeCache: new WeakMap() };
@@ -1807,6 +2199,9 @@ function policyForCompiled(compiled, options) {
 }
 
 function matchCompiled(compiled, candidate, policyInput) {
+  if (!COMPILED_OBJECTS.has(compiled)) {
+    throw new GlobCageError(GLOBCAGE_ERROR_CODES.INPUT_TYPE, 'compiled glob must be an unmodified object returned by compileGlob');
+  }
   const policy = policyInput === undefined ? (compiled.policyConfig || resolvePolicy(compiled.policy)) : resolvePolicy(policyInput);
   const pathSegments = validatePathInput(candidate, policy);
   if (compiled.comment || compiled.alternatives.length === 0) return false;
@@ -1844,6 +2239,7 @@ function filterPaths(patternOrCompiled, candidates, options) {
   return deepFreeze(output);
 }
 const __exports = Object.create(null);
+__exports["compiledSecurityFindings"] = compiledSecurityFindings;
 __exports["compileGlobInternal"] = compileGlobInternal;
 __exports["compileGlob"] = compileGlob;
 __exports["matchCompiledAlternative"] = matchCompiledAlternative;
@@ -1858,7 +2254,7 @@ return __exports;
 
 const __globcageModule6 = (() => {
 const { GLOBCAGE_ERROR_CODES, GLOBCAGE_SEVERITY, GlobCageError } = __globcageModule0;
-const { compileGlobInternal, matchCompiled } = __globcageModule5;
+const { compileGlobInternal, compiledSecurityFindings, matchCompiled } = __globcageModule5;
 const { resolvePolicy } = __globcageModule2;
 const { scanPatternLexical } = __globcageModule4;
 const { deepFreeze, hasBlockingFinding, makeFinding, nullObject, pushFinding } = __globcageModule1;
@@ -1870,7 +2266,13 @@ const SECRET_CANARIES = Object.freeze([
   '.aws/credentials',
   'id_rsa',
   'secrets/prod.pem',
-  'certs/server.key'
+  'certs/server.key',
+  'server.pem',
+  'server.key',
+  'bundle.p12',
+  'store.pfx',
+  'prod.pem',
+  '.env.production'
 ]);
 
 const DOTFILE_CANARIES = Object.freeze([
@@ -1906,6 +2308,14 @@ function pushSyntaxFinding(findings, error, policy, state) {
     policy.maxFindings,
     state
   );
+}
+
+function addSemanticFindings(compiled, policy, findings, state) {
+  if (compiled === null || compiled.comment) return;
+  for (const item of compiledSecurityFindings(compiled, policy)) {
+    if (findings.some((finding) => finding.code === item.code)) continue;
+    pushFinding(findings, makeFinding(item.code, item.severity, item.message), policy.maxFindings, state);
+  }
 }
 
 function addCanaryFindings(compiled, policy, findings, state) {
@@ -1962,7 +2372,7 @@ function auditGlob(pattern, options) {
   let syntaxValid = typeof pattern === 'string';
   if (typeof pattern === 'string') {
     try {
-      compiled = compileGlobInternal(pattern, policy, false);
+      compiled = compileGlobInternal(pattern, policy, false, { findings, state });
     } catch (error) {
       if (error instanceof GlobCageError) {
         syntaxValid = SYNTAX_INVALID_CODES.has(error.code) ? false : syntaxValid;
@@ -1973,6 +2383,7 @@ function auditGlob(pattern, options) {
       }
     }
   }
+  addSemanticFindings(compiled, policy, findings, state);
   addCanaryFindings(compiled, policy, findings, state);
   const stats = compiled === null
     ? deepFreeze({ atoms: 0, stars: 0, classes: 0, extglobs: 0, globstars: 0, states: 0, expansions: 0, segments: 0 })
@@ -2043,16 +2454,17 @@ return __exports;
 const __globcageModule7 = (() => {
 const { GLOBCAGE_ERROR_CODES, GlobCageError } = __globcageModule0;
 const { resolvePolicy } = __globcageModule2;
-const { controlCharacterOffset, firstUnpairedSurrogateOffset } = __globcageModule1;
-const ESCAPED_CHARS = new Set(['*', '?', '[', ']', '{', '}', '(', ')', '!', '@', '+', '\\', '#']);
+const { bidiOrLineControlOffset, controlCharacterOffset, firstUnpairedSurrogateOffset, utf8ByteLength } = __globcageModule1;
+const ESCAPED_CHARS = new Set(['*', '?', '[', ']', '{', '}', '(', ')', '!', '@', '+', '\\', '#', '~']);
 
 function escapeGlob(literal, options) {
   const policy = resolvePolicy(options);
   if (typeof literal !== 'string') {
     throw new GlobCageError(GLOBCAGE_ERROR_CODES.INPUT_TYPE, 'literal path segment must be a string', { detail: { type: typeof literal } });
   }
-  if (literal.length > policy.maxComponentLength) {
-    throw new GlobCageError(GLOBCAGE_ERROR_CODES.COMPONENT_TOO_LONG, 'literal path segment length exceeds policy budget', { detail: { length: literal.length, maximum: policy.maxComponentLength } });
+  const bytes = utf8ByteLength(literal);
+  if (bytes > policy.maxComponentLength) {
+    throw new GlobCageError(GLOBCAGE_ERROR_CODES.COMPONENT_TOO_LONG, 'literal path segment UTF-8 byte length exceeds policy budget', { detail: { bytes, maximum: policy.maxComponentLength } });
   }
   if (literal.includes('/')) {
     throw new GlobCageError(GLOBCAGE_ERROR_CODES.INVALID_OPTIONS, 'escapeGlob accepts one path segment, not a separated path');
@@ -2061,6 +2473,8 @@ function escapeGlob(literal, options) {
   if (nul !== -1) throw new GlobCageError(GLOBCAGE_ERROR_CODES.NUL_BYTE, 'literal path segment contains a NUL byte', { offset: nul });
   const control = controlCharacterOffset(literal);
   if (control !== -1) throw new GlobCageError(GLOBCAGE_ERROR_CODES.CONTROL_CHARACTER, 'literal path segment contains a control character', { offset: control });
+  const bidi = bidiOrLineControlOffset(literal);
+  if (bidi !== -1) throw new GlobCageError(GLOBCAGE_ERROR_CODES.BIDI_CONTROL, 'literal path segment contains a bidirectional or line-separator control character', { offset: bidi });
   const surrogate = firstUnpairedSurrogateOffset(literal);
   if (surrogate !== -1) throw new GlobCageError(GLOBCAGE_ERROR_CODES.UNPAIRED_SURROGATE, 'literal path segment contains an unpaired Unicode surrogate', { offset: surrogate });
   let output = '';
@@ -2083,7 +2497,7 @@ const { GLOBCAGE_ERROR_CODES, GlobCageError } = __globcageModule0;
 const { compileGlob, isCompiledGlob, matchCompiled } = __globcageModule5;
 const { resolvePolicy } = __globcageModule2;
 const { percentDecodeRepeated } = __globcageModule4;
-const { controlCharacterOffset, deepFreeze, firstUnpairedSurrogateOffset, normalizeSeparators } = __globcageModule1;
+const { bidiOrLineControlOffset, controlCharacterOffset, deepFreeze, firstUnpairedSurrogateOffset, normalizeSeparators, utf8ByteLength } = __globcageModule1;
 function isDrivePrefix(text) {
   return text.length >= 2 && ((text[0] >= 'a' && text[0] <= 'z') || (text[0] >= 'A' && text[0] <= 'Z')) && text[1] === ':';
 }
@@ -2122,13 +2536,27 @@ function normalizeAbsoluteLexical(input) {
   return '/' + joined;
 }
 
-function cleanCandidateInput(path) {
+function windowsTrailingParentSegment(segment) {
+  return /^\.{2}[. ]+$/.test(segment);
+}
+
+function hasParentForm(path) {
+  return normalizeSeparators(path).split('/').some((segment) => segment === '..' || windowsTrailingParentSegment(segment));
+}
+
+function cleanCandidateInput(path, policy) {
   if (typeof path !== 'string' || path.length === 0) return false;
+  if (utf8ByteLength(path) > policy.maxPathLength) return false;
   if (path.includes('\0')) return false;
   if (controlCharacterOffset(path) !== -1) return false;
+  if (bidiOrLineControlOffset(path) !== -1) return false;
   if (firstUnpairedSurrogateOffset(path) !== -1) return false;
-  const decoded = normalizeSeparators(percentDecodeRepeated(path));
-  if (decoded.split('/').includes('..')) return false;
+  const normalized = normalizeSeparators(path);
+  if (isDrivePrefix(normalized) && normalized[2] !== '/') return false;
+  const decoded = percentDecodeRepeated(path);
+  const decodedNormalized = normalizeSeparators(decoded);
+  if (hasParentForm(path) || hasParentForm(decoded)) return false;
+  if (normalized.split('/').length !== decodedNormalized.split('/').length) return false;
   return true;
 }
 
@@ -2182,10 +2610,16 @@ function validateRoot(rootDir) {
   if (typeof rootDir !== 'string' || rootDir.length === 0) {
     throw new GlobCageError(GLOBCAGE_ERROR_CODES.ROOT_INVALID, 'root directory must be a non-empty string');
   }
-  if (rootDir.includes('\0') || controlCharacterOffset(rootDir) !== -1 || firstUnpairedSurrogateOffset(rootDir) !== -1) {
+  if (utf8ByteLength(rootDir) > 4096 || rootDir.includes('\0') || controlCharacterOffset(rootDir) !== -1 || bidiOrLineControlOffset(rootDir) !== -1 || firstUnpairedSurrogateOffset(rootDir) !== -1) {
     throw new GlobCageError(GLOBCAGE_ERROR_CODES.ROOT_INVALID, 'root directory contains a NUL, control, or invalid Unicode character');
   }
   const normalized = normalizeAbsoluteLexical(rootDir);
+  if (normalized !== null) {
+    const lowered = normalized.toLowerCase();
+    if (lowered.startsWith('//./') || lowered.startsWith('//?/')) {
+      throw new GlobCageError(GLOBCAGE_ERROR_CODES.ROOT_INVALID, 'root directory must not use a Windows device namespace path');
+    }
+  }
   if (normalized === null) {
     throw new GlobCageError(GLOBCAGE_ERROR_CODES.ROOT_INVALID, 'root directory must be an absolute POSIX, Windows drive, or UNC path');
   }
@@ -2193,7 +2627,7 @@ function validateRoot(rootDir) {
 }
 
 function containment(root, candidate, policy) {
-  if (!cleanCandidateInput(candidate)) return null;
+  if (!cleanCandidateInput(candidate, policy)) return null;
   const normalizedInput = normalizeSeparators(candidate);
   const rawHasParent = normalizedInput.split('/').includes('..');
   if (rawHasParent) return null;

@@ -5,7 +5,8 @@ import {
   firstUnpairedSurrogateOffset,
   makeFinding,
   normalizeSeparators,
-  pushFinding
+  pushFinding,
+  utf8ByteLength
 } from './utils.mjs';
 
 function driveLike(text) {
@@ -28,9 +29,10 @@ function percentDecodeOnce(text) {
   return output;
 }
 
-export function percentDecodeRepeated(text, rounds = 3) {
+export function percentDecodeRepeated(text, rounds) {
+  const maximum = rounds === undefined ? text.length : Math.max(0, Math.min(rounds, text.length));
   let current = text;
-  for (let round = 0; round < rounds; round += 1) {
+  for (let round = 0; round < maximum; round += 1) {
     const next = percentDecodeOnce(current);
     if (next === current) break;
     current = next;
@@ -38,9 +40,13 @@ export function percentDecodeRepeated(text, rounds = 3) {
   return current;
 }
 
+function windowsTrailingParentSegment(segment) {
+  return segment === '..' || /^\.{2}[. ]+$/.test(segment);
+}
+
 function hasTraversalSegment(text) {
   const normalized = normalizeSeparators(text);
-  return normalized.split('/').some((segment) => segment === '..');
+  return normalized.split('/').some((segment) => windowsTrailingParentSegment(segment));
 }
 
 function isBroadOnlyPattern(text) {
@@ -83,6 +89,18 @@ function looksLikeUncPath(pattern) {
   return index > 2 && index < pattern.length;
 }
 
+function uniqueForms(values) {
+  return Object.freeze(Array.from(new Set(values)));
+}
+
+function firstMapped(forms, mapper) {
+  for (const form of forms) {
+    const value = mapper(form);
+    if (value !== null && value !== false) return value;
+  }
+  return null;
+}
+
 export function scanPatternLexical(pattern, policy, findings, state) {
   const push = (code, severity, message, extras = {}) => {
     pushFinding(findings, makeFinding(code, severity, message, extras), policy.maxFindings, state);
@@ -93,8 +111,9 @@ export function scanPatternLexical(pattern, policy, findings, state) {
     push(GLOBCAGE_ERROR_CODES.INPUT_TYPE, GLOBCAGE_SEVERITY.CRITICAL, 'glob pattern must be a string', { detail: { type: typeof pattern } });
     return;
   }
-  if (pattern.length > policy.maxPatternLength) {
-    push(GLOBCAGE_ERROR_CODES.INPUT_TOO_LONG, GLOBCAGE_SEVERITY.HIGH, 'glob pattern length exceeds policy budget', { detail: { length: pattern.length, maximum: policy.maxPatternLength } });
+  const patternBytes = utf8ByteLength(pattern);
+  if (patternBytes > policy.maxPatternLength) {
+    push(GLOBCAGE_ERROR_CODES.INPUT_TOO_LONG, GLOBCAGE_SEVERITY.HIGH, 'glob pattern UTF-8 byte length exceeds policy budget', { detail: { bytes: patternBytes, maximum: policy.maxPatternLength } });
   }
   const nul = pattern.indexOf('\0');
   if (nul !== -1) {
@@ -114,10 +133,23 @@ export function scanPatternLexical(pattern, policy, findings, state) {
   }
 
   const windowsNormalized = normalizeSeparators(pattern);
-  const normalized = pattern;
-  const decoded = normalizeSeparators(percentDecodeRepeated(pattern));
-  if (hasTraversalSegment(pattern) || hasTraversalSegment(windowsNormalized) || hasTraversalSegment(decoded)) {
-    const encoded = !hasTraversalSegment(pattern) && !hasTraversalSegment(windowsNormalized) && hasTraversalSegment(decoded);
+  const decodedRaw = percentDecodeRepeated(pattern);
+  const decoded = normalizeSeparators(decodedRaw);
+  const separatorForms = uniqueForms([pattern, windowsNormalized, decoded]);
+  const directForms = uniqueForms([pattern, decodedRaw]);
+
+  if (nul === -1 && decoded.includes('\0')) {
+    push(GLOBCAGE_ERROR_CODES.NUL_BYTE, GLOBCAGE_SEVERITY.CRITICAL, 'percent-encoded glob input decodes to a NUL byte', { detail: { encoded: true } });
+  }
+  const decodedControl = controlCharacterOffset(decoded);
+  if (control === -1 && decodedControl !== -1) {
+    push(GLOBCAGE_ERROR_CODES.CONTROL_CHARACTER, GLOBCAGE_SEVERITY.HIGH, 'percent-encoded glob input decodes to a control character', { detail: { encoded: true } });
+  }
+
+  const rawTraversal = hasTraversalSegment(pattern) || hasTraversalSegment(windowsNormalized);
+  const decodedTraversal = hasTraversalSegment(decoded);
+  if (rawTraversal || decodedTraversal) {
+    const encoded = !rawTraversal && decodedTraversal;
     push(
       encoded ? GLOBCAGE_ERROR_CODES.ENCODED_TRAVERSAL : GLOBCAGE_ERROR_CODES.TRAVERSAL,
       severityFor(policy.allowTraversal),
@@ -126,18 +158,25 @@ export function scanPatternLexical(pattern, policy, findings, state) {
     );
   }
 
-  if (windowsNormalized.startsWith('//?/') || windowsNormalized.startsWith('//./')) {
+  const hasDevicePath = separatorForms.some((form) => form.startsWith('//?/') || form.startsWith('//./'));
+  const hasUncPath = separatorForms.some((form) => looksLikeUncPath(form) || form.startsWith('//'));
+  const hasDrivePath = separatorForms.some((form) => driveLike(form));
+  const hasAbsolutePath = directForms.some((form) => form.startsWith('/'));
+  if (hasDevicePath) {
     push(GLOBCAGE_ERROR_CODES.DEVICE_PATH, severityFor(policy.allowUNC), 'glob pattern uses a Windows device path namespace');
-  } else if (looksLikeUncPath(pattern) || pattern.startsWith('//')) {
+  } else if (hasUncPath) {
     push(GLOBCAGE_ERROR_CODES.UNC_PATH, severityFor(policy.allowUNC), 'glob pattern uses a UNC or server-share path');
-  } else if (driveLike(pattern) || driveLike(windowsNormalized)) {
+  } else if (hasDrivePath) {
     push(GLOBCAGE_ERROR_CODES.WINDOWS_DRIVE_PATH, severityFor(policy.allowWindowsDrive), 'glob pattern uses a Windows drive-letter path');
-  } else if (pattern.startsWith('/')) {
+  } else if (hasAbsolutePath) {
     push(GLOBCAGE_ERROR_CODES.ABSOLUTE_PATH, severityFor(policy.allowAbsolute), 'glob pattern is an absolute path');
   }
 
-  const firstSegment = normalized.split('/')[0] || '';
-  if (firstSegment === '~' || firstSegment.startsWith('~')) {
+  const tildeForm = firstMapped(directForms, (form) => {
+    const firstSegment = form.split('/')[0] || '';
+    return firstSegment === '~' || firstSegment.startsWith('~') ? firstSegment : null;
+  });
+  if (tildeForm !== null) {
     push(GLOBCAGE_ERROR_CODES.TILDE_EXPANSION, severityFor(policy.allowTilde), 'glob pattern can invoke home-directory tilde expansion');
   }
 
@@ -145,12 +184,12 @@ export function scanPatternLexical(pattern, policy, findings, state) {
     push(GLOBCAGE_ERROR_CODES.BROAD_WILDCARD, GLOBCAGE_SEVERITY.HIGH, 'glob pattern is an unbounded broad wildcard');
   }
 
-  const dotfile = firstDotfileSegment(pattern);
+  const dotfile = firstMapped(separatorForms, (form) => firstDotfileSegment(form));
   if (!policy.allowDotfiles && dotfile !== null) {
     push(GLOBCAGE_ERROR_CODES.DOTFILE_DENIED, GLOBCAGE_SEVERITY.HIGH, 'glob pattern explicitly addresses a hidden dotfile path', { offset: dotfile.offset, detail: { segment: dotfile.segment } });
   }
 
-  const secret = secretSegmentFinding(pattern);
+  const secret = firstMapped(separatorForms, (form) => secretSegmentFinding(form));
   if (policy.protectSecrets && secret !== null) {
     push(GLOBCAGE_ERROR_CODES.SECRET_FILE, GLOBCAGE_SEVERITY.CRITICAL, 'glob pattern explicitly addresses a credential, key, or secret-file location', { detail: { segment: secret } });
   }

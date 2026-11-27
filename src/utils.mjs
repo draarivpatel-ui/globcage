@@ -18,6 +18,26 @@ export function deepFreeze(value, seen = new Set()) {
   return Object.freeze(value);
 }
 
+function copyForFreeze(value, seen) {
+  if (value === null || typeof value !== 'object') return value;
+  if (seen.has(value)) return seen.get(value);
+  if (Array.isArray(value)) {
+    const copy = [];
+    seen.set(value, copy);
+    for (const item of value) copy.push(copyForFreeze(item, seen));
+    return copy;
+  }
+  const copy = nullObject();
+  seen.set(value, copy);
+  for (const key of Object.keys(value)) copy[key] = copyForFreeze(value[key], seen);
+  return copy;
+}
+
+export function deepFreezeCopy(value) {
+  if (value === null || typeof value !== 'object') return value;
+  return deepFreeze(copyForFreeze(value, new Map()));
+}
+
 export const DANGEROUS_KEYS = Object.freeze(['__proto__', 'constructor', 'prototype', 'toString', 'valueOf']);
 
 export function hasDangerousKey(value, depth = 0) {
@@ -35,7 +55,7 @@ export function makeFinding(code, severity, message, extras = {}) {
   finding.severity = severity;
   finding.message = message;
   if (typeof extras.offset === 'number') finding.offset = extras.offset;
-  if (extras.detail !== undefined) finding.detail = deepFreeze(extras.detail);
+  if (extras.detail !== undefined) finding.detail = deepFreezeCopy(extras.detail);
   return Object.freeze(finding);
 }
 
@@ -60,6 +80,18 @@ export function hasBlockingFinding(findings) {
 
 export function codePoints(text) {
   return Array.from(text);
+}
+
+export function utf8ByteLength(text) {
+  let total = 0;
+  for (const char of text) {
+    const cp = char.codePointAt(0);
+    if (cp <= 0x7f) total += 1;
+    else if (cp <= 0x7ff) total += 2;
+    else if (cp <= 0xffff) total += 3;
+    else total += 4;
+  }
+  return total;
 }
 
 export function isHighSurrogate(unit) {

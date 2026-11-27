@@ -1,6 +1,6 @@
 import { GLOBCAGE_ERROR_CODES, GlobCageError } from './errors.mjs';
 import { resolvePolicy } from './policy.mjs';
-import { deepFreeze } from './utils.mjs';
+import { bidiOrLineControlOffset, controlCharacterOffset, deepFreeze, firstUnpairedSurrogateOffset, utf8ByteLength } from './utils.mjs';
 
 function braceError(code, message, offset, detail) {
   return new GlobCageError(code, message, { offset, detail });
@@ -256,12 +256,25 @@ function validateExpansionInput(pattern, policy) {
   if (typeof pattern !== 'string') {
     throw new GlobCageError(GLOBCAGE_ERROR_CODES.INPUT_TYPE, 'glob pattern must be a string', { detail: { type: typeof pattern } });
   }
-  if (pattern.length > policy.maxPatternLength) {
-    throw new GlobCageError(GLOBCAGE_ERROR_CODES.INPUT_TOO_LONG, 'glob pattern length exceeds policy budget', { detail: { length: pattern.length, maximum: policy.maxPatternLength } });
+  const bytes = utf8ByteLength(pattern);
+  if (bytes > policy.maxPatternLength) {
+    throw new GlobCageError(GLOBCAGE_ERROR_CODES.INPUT_TOO_LONG, 'glob pattern UTF-8 byte length exceeds policy budget', { detail: { bytes, maximum: policy.maxPatternLength } });
   }
   const nul = pattern.indexOf('\0');
   if (nul !== -1) {
     throw new GlobCageError(GLOBCAGE_ERROR_CODES.NUL_BYTE, 'glob pattern contains a NUL byte', { offset: nul });
+  }
+  const control = controlCharacterOffset(pattern);
+  if (control !== -1) {
+    throw new GlobCageError(GLOBCAGE_ERROR_CODES.CONTROL_CHARACTER, 'glob pattern contains a control character', { offset: control });
+  }
+  const bidi = bidiOrLineControlOffset(pattern);
+  if (bidi !== -1) {
+    throw new GlobCageError(GLOBCAGE_ERROR_CODES.BIDI_CONTROL, 'glob pattern contains a bidirectional or line-separator control character', { offset: bidi });
+  }
+  const surrogate = firstUnpairedSurrogateOffset(pattern);
+  if (surrogate !== -1) {
+    throw new GlobCageError(GLOBCAGE_ERROR_CODES.UNPAIRED_SURROGATE, 'glob pattern contains an unpaired Unicode surrogate', { offset: surrogate });
   }
 }
 
