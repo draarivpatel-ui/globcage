@@ -1139,10 +1139,14 @@ function policyForCompiled(compiled, options) {
   return resolvePolicy(options);
 }
 
-export function matchCompiled(compiled, candidate, policyInput) {
+function validateCompiledInput(compiled) {
   if (!COMPILED_OBJECTS.has(compiled)) {
     throw new GlobCageError(GLOBCAGE_ERROR_CODES.INPUT_TYPE, 'compiled glob must be an unmodified object returned by compileGlob');
   }
+}
+
+export function matchCompiled(compiled, candidate, policyInput) {
+  validateCompiledInput(compiled);
   const policy = policyInput === undefined ? (compiled.policyConfig || resolvePolicy(compiled.policy)) : resolvePolicy(policyInput);
   const pathSegments = validatePathInput(candidate, policy);
   if (compiled.comment || compiled.alternatives.length === 0) return false;
@@ -1154,26 +1158,44 @@ export function matchCompiled(compiled, candidate, policyInput) {
 }
 
 export function matchGlob(patternOrCompiled, candidate, options) {
-  if (isCompiledGlob(patternOrCompiled)) return matchCompiled(patternOrCompiled, candidate, policyForCompiled(patternOrCompiled, options));
+  if (isCompiledGlob(patternOrCompiled)) {
+    validateCompiledInput(patternOrCompiled);
+    return matchCompiled(patternOrCompiled, candidate, policyForCompiled(patternOrCompiled, options));
+  }
   const compiled = compileGlob(patternOrCompiled, options);
   return matchCompiled(compiled, candidate, resolvePolicy(options));
 }
+
+const CANDIDATE_VALIDATION_ERROR_CODES = new Set([
+  GLOBCAGE_ERROR_CODES.INPUT_TYPE,
+  GLOBCAGE_ERROR_CODES.PATH_TOO_LONG,
+  GLOBCAGE_ERROR_CODES.TOO_MANY_SEGMENTS,
+  GLOBCAGE_ERROR_CODES.COMPONENT_TOO_LONG,
+  GLOBCAGE_ERROR_CODES.CONTROL_CHARACTER,
+  GLOBCAGE_ERROR_CODES.BIDI_CONTROL,
+  GLOBCAGE_ERROR_CODES.NUL_BYTE,
+  GLOBCAGE_ERROR_CODES.UNPAIRED_SURROGATE,
+  GLOBCAGE_ERROR_CODES.TRAVERSAL
+]);
 
 export function filterPaths(patternOrCompiled, candidates, options) {
   if (!Array.isArray(candidates)) {
     throw new GlobCageError(GLOBCAGE_ERROR_CODES.INPUT_TYPE, 'candidate paths must be an array of strings', { detail: { type: typeof candidates } });
   }
-  const policy = resolvePolicy(options || (isCompiledGlob(patternOrCompiled) ? patternOrCompiled.policyConfig || patternOrCompiled.policy : undefined));
+  const compiledInput = isCompiledGlob(patternOrCompiled);
+  if (compiledInput) validateCompiledInput(patternOrCompiled);
+  const policy = resolvePolicy(options || (compiledInput ? patternOrCompiled.policyConfig || patternOrCompiled.policy : undefined));
   if (candidates.length > policy.maxCandidates) {
     throw new GlobCageError(GLOBCAGE_ERROR_CODES.TOO_MANY_CANDIDATES, 'candidate path count exceeds policy budget', { detail: { count: candidates.length, maximum: policy.maxCandidates } });
   }
-  const compiled = isCompiledGlob(patternOrCompiled) ? patternOrCompiled : compileGlob(patternOrCompiled, policy);
+  const compiled = compiledInput ? patternOrCompiled : compileGlob(patternOrCompiled, policy);
+  validateCompiledInput(compiled);
   const output = [];
   for (const candidate of candidates) {
     try {
       if (matchCompiled(compiled, candidate, policy)) output.push(candidate);
     } catch (error) {
-      if (error instanceof GlobCageError) continue;
+      if (error instanceof GlobCageError && CANDIDATE_VALIDATION_ERROR_CODES.has(error.code)) continue;
       throw error;
     }
   }

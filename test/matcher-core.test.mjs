@@ -141,6 +141,31 @@ test('filterPaths returns matching input order without duplicates removed', () =
   assert.equal(Object.isFrozen(result), true);
 });
 
+test('filterPaths propagates step-budget exhaustion instead of returning a partial result', () => {
+  const compiled = compileGlob('a*a*a*a*b', workspaceOptions({ maxSteps: 1 }));
+  assert.throws(
+    () => filterPaths(compiled, ['a'.repeat(1000)], workspaceOptions({ maxSteps: 1 })),
+    (error) => error && error.code === 'GLOBCAGE_STEP_LIMIT'
+  );
+});
+
+test('filterPaths still skips invalid candidate strings without hiding evaluation errors', () => {
+  const result = filterPaths('src/*.js', ['src/a.js', '../outside.js', 'src/b.js'], workspaceOptions());
+  assert.deepEqual([...result], ['src/a.js', 'src/b.js']);
+});
+
+test('filterPaths rejects a shape-only invalid compiled matcher before candidate filtering', () => {
+  const invalid = { kind: 'globcage-compiled-glob', alternatives: [] };
+  assert.throws(() => filterPaths(invalid, ['x.js'], workspaceOptions()), (error) => error && error.code === 'GLOBCAGE_INPUT_TYPE');
+  assert.throws(() => filterPaths(invalid, [], workspaceOptions()), (error) => error && error.code === 'GLOBCAGE_INPUT_TYPE');
+});
+
+test('filterPaths rejects an unregistered clone of a valid compiled matcher', () => {
+  const compiled = compileGlob('src/*.js', workspaceOptions());
+  const clone = { ...compiled };
+  assert.throws(() => filterPaths(clone, ['src/a.js'], workspaceOptions()), (error) => error && error.code === 'GLOBCAGE_INPUT_TYPE');
+});
+
 test('gitignore basename rule matches at depth and exposes negation metadata', () => {
   const positive = compileGlob('generated.txt', { policy: 'gitignore', protectSecrets: false });
   assert.equal(positive.match('a/b/generated.txt'), true);

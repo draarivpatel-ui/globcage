@@ -62,7 +62,7 @@ The ordinary wildcard core uses deterministic dynamic programming and Thompson-s
 
 - `compileGlob(pattern, options)` returns an immutable compiled matcher with a `match(candidate)` method.
 - `matchGlob(patternOrCompiled, candidate, options)` returns a boolean.
-- `filterPaths(patternOrCompiled, candidates, options)` returns an immutable array of matching candidate strings.
+- `filterPaths(patternOrCompiled, candidates, options)` returns an immutable array of matching candidate strings. Invalid compiled matchers throw before filtering begins. Invalid candidate strings are skipped one at a time, but evaluation and resource errors such as `GLOBCAGE_STEP_LIMIT` throw instead of being converted into a partial result.
 - `matchWithinRoot(rootDir, patternOrCompiled, candidatePaths, options)` returns only matches that remain inside `rootDir` after POSIX or Windows separator normalization, parent-reference rejection, and best-effort symlink resolution.
 - `isPathWithinRoot(rootDir, candidate, options)` is the boolean containment primitive.
 
